@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Config with session key — never commit this
+.config/
+*.json
+
+# Virtual envs
+venv/
+.venv/
+env/
+
+# OS
+Thumbs.db
+desktop.ini
