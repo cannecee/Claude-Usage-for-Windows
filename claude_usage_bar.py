@@ -34,10 +34,10 @@ BLUE    = "#56ccf2"
 ORANGE  = "#f2994a"
 
 POLL_PRESETS = [
-    ("5 dk",  300),
-    ("15 dk", 900),
-    ("30 dk", 1800),
-    ("1 sa",  3600),
+    ("5 min",  300),
+    ("15 min", 900),
+    ("30 min", 1800),
+    ("1 hr",   3600),
 ]
 
 _HEADERS = {
@@ -53,7 +53,7 @@ def load_config() -> Dict:
             return json.loads(CONFIG_FILE.read_text("utf-8"))
         except Exception:
             pass
-    return {"session_key": "", "refresh_interval": 300}
+    return {"session_key": "", "refresh_interval": 300, "always_on_top": False}
 
 
 def save_config(cfg: Dict):
@@ -125,11 +125,11 @@ def _fmt_reset(resets_at: str) -> str:
         dt   = datetime.fromisoformat(resets_at.replace("Z", "+00:00"))
         diff = dt - datetime.now(timezone.utc)
         s    = int(diff.total_seconds())
-        if s <= 0:   return "şimdi"
-        if s < 60:   return f"{s} sn"
-        if s < 3600: return f"{s // 60} dk {s % 60} sn"
-        if s < 86400:return f"{s // 3600} sa {(s % 3600) // 60} dk"
-        return f"{s // 86400} gün {(s % 86400) // 3600} sa"
+        if s <= 0:   return "now"
+        if s < 60:   return f"{s}s"
+        if s < 3600: return f"{s // 60}m {s % 60}s"
+        if s < 86400:return f"{s // 3600}h {(s % 3600) // 60}m"
+        return f"{s // 86400}d {(s % 86400) // 3600}h"
     except Exception:
         return resets_at
 
@@ -155,15 +155,15 @@ class ClaudeWebAPI:
         try:
             r = self._get("/organizations")
             if r.status_code != 200:
-                return {"ok": False, "error": f"Org alınamadı ({r.status_code}) — sessionKey geçersiz olabilir."}
+                return {"ok": False, "error": f"Could not get org ({r.status_code}) — sessionKey may be invalid."}
             orgs = r.json()
             if not orgs:
-                return {"ok": False, "error": "Organizasyon bulunamadı."}
+                return {"ok": False, "error": "No organization found."}
             org_id = orgs[0].get("uuid") or orgs[0].get("id")
 
             r2 = self._get(f"/organizations/{org_id}/usage")
             if r2.status_code != 200:
-                return {"ok": False, "error": f"Kullanım alınamadı ({r2.status_code})"}
+                return {"ok": False, "error": f"Could not get usage ({r2.status_code})"}
 
             raw    = r2.json()
             models = {}
@@ -253,11 +253,11 @@ def make_icon(five_pct: Optional[float] = None,
 # ── History Chart ─────────────────────────────────────────────────────────────
 
 class HistoryChart(tk.Frame):
-    RANGES = [("1s", 1), ("6s", 6), ("1g", 24), ("7g", 168), ("30g", 720)]
+    RANGES = [("1h", 1), ("6h", 6), ("1d", 24), ("7d", 168), ("30d", 720)]
     SERIES = [
-        ("5 Saatlik", "five_pct",  "#56ccf2"),
-        ("7 Günlük",  "seven_pct", "#6fcf97"),
-        ("Opus",      "opus_pct",  "#cc85ff"),
+        ("5-Hour", "five_pct",  "#56ccf2"),
+        ("7-Day",  "seven_pct", "#6fcf97"),
+        ("Opus",   "opus_pct",  "#cc85ff"),
     ]
 
     def __init__(self, parent, history: HistoryManager, **kw):
@@ -273,7 +273,7 @@ class HistoryChart(tk.Frame):
         # Range buttons
         top = tk.Frame(self, bg=DARK_BG)
         top.pack(fill="x", padx=14, pady=(6, 2))
-        tk.Label(top, text="Geçmiş:", bg=DARK_BG, fg=DIM,
+        tk.Label(top, text="History:", bg=DARK_BG, fg=DIM,
                  font=("Segoe UI", 8)).pack(side="left", padx=(0, 6))
         for lbl, hrs in self.RANGES:
             b = tk.Label(top, text=lbl, bg=CARD_BG, fg=DIM,
@@ -331,7 +331,7 @@ class HistoryChart(tk.Frame):
 
         entries = self._entries
         if not entries:
-            c.create_text(W // 2, H // 2, text="Henüz veri yok",
+            c.create_text(W // 2, H // 2, text="No data yet",
                           fill=DIM, font=("Segoe UI", 9))
             return
 
@@ -368,7 +368,7 @@ class HistoryChart(tk.Frame):
                 idx = min(range(len(ts_list)),
                           key=lambda i: abs(ts_list[i] - target))
                 e = entries[idx]
-                parts = [f"{lbl}: %{int((e.get(key) or 0) * 100)}"
+                parts = [f"{lbl}: {int((e.get(key) or 0) * 100)}%"
                          for lbl, key, _ in self.SERIES]
                 try:
                     ts_str = datetime.fromisoformat(e["ts"]).astimezone().strftime("%d.%m %H:%M")
@@ -389,14 +389,17 @@ class HistoryChart(tk.Frame):
 # ── Usage Popup ───────────────────────────────────────────────────────────────
 
 class UsagePopup:
-    def __init__(self, history: HistoryManager):
+    def __init__(self, history: HistoryManager, cfg: Dict):
         self._history = history
+        self._cfg_ref = cfg
         self._data: Optional[Dict]     = None
         self._lock  = threading.Lock()
         self._root: Optional[tk.Tk]    = None
         self._body: Optional[tk.Frame] = None
         self._dot:  Optional[tk.Label] = None
+        self._pin:  Optional[tk.Label] = None
         self._chart: Optional[HistoryChart] = None
+        self._always_on_top = bool(cfg.get("always_on_top", False))
         self.visible = False
 
     def update_data(self, data: Dict):
@@ -428,6 +431,7 @@ class UsagePopup:
         self._root  = None
         self._body  = None
         self._dot   = None
+        self._pin   = None
         self._chart = None
         self.visible = False
 
@@ -438,7 +442,7 @@ class UsagePopup:
         root.configure(bg=DARK_BG)
         root.resizable(False, False)
         root.protocol("WM_DELETE_WINDOW", self._close)
-        root.attributes("-topmost", True)
+        root.attributes("-topmost", self._always_on_top)
 
         W, H = 400, 680
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
@@ -449,9 +453,21 @@ class UsagePopup:
         hdr.pack(fill="x", padx=16, pady=(14, 0))
         tk.Label(hdr, text="Claude Usage", font=("Segoe UI", 14, "bold"),
                  bg=DARK_BG, fg=ACCENT).pack(side="left")
-        self._dot = tk.Label(hdr, text="●", font=("Segoe UI", 11),
-                              bg=DARK_BG, fg=DIM)
-        self._dot.pack(side="right")
+        right = tk.Frame(hdr, bg=DARK_BG)
+        right.pack(side="right")
+        self._dot = tk.Label(right, text="●", font=("Segoe UI", 11),
+                             bg=DARK_BG, fg=DIM)
+        self._dot.pack(side="right", padx=(8, 0))
+        self._pin = tk.Label(
+            right,
+            text="📌" if self._always_on_top else "📍",
+            font=("Segoe UI", 12),
+            bg=DARK_BG,
+            fg=(ACCENT if self._always_on_top else DIM),
+            cursor="hand2",
+        )
+        self._pin.pack(side="right")
+        self._pin.bind("<Button-1>", lambda _e: self._toggle_topmost())
         tk.Frame(root, bg=ACCENT, height=2).pack(fill="x", padx=16, pady=(8, 0))
 
         # Scrollable body
@@ -476,6 +492,7 @@ class UsagePopup:
         self._root  = None
         self._body  = None
         self._dot   = None
+        self._pin   = None
         self._chart = None
 
     # ── Drawing ───────────────────────────────────────────────────────────────
@@ -491,14 +508,14 @@ class UsagePopup:
             data = self._data
 
         if data is None:
-            self._lbl(self._body, "Veri yükleniyor…", fg=DIM, pady=30)
+            self._lbl(self._body, "Loading data…", fg=DIM, pady=30)
             return
 
         if not data.get("ok"):
             card = self._card()
-            self._lbl(card, f"⚠  {data.get('error', 'Bilinmeyen hata')}",
+            self._lbl(card, f"⚠  {data.get('error', 'Unknown error')}",
                       fg=RED, wraplength=340, justify="left")
-            self._lbl(card, "\nSağ tık → Ayarlar → sessionKey girin.", fg=DIM)
+            self._lbl(card, "\nRight click → Settings → enter sessionKey.", fg=DIM)
             if self._dot:
                 self._dot.configure(fg=RED)
             return
@@ -515,7 +532,7 @@ class UsagePopup:
         except Exception:
             ts = ""
         if ts:
-            self._lbl(foot, f"Güncellendi: {ts}", fg=DIM, font_size=8)
+            self._lbl(foot, f"Updated: {ts}", fg=DIM, font_size=8)
 
     def _draw_usage(self, raw: Dict, models: Dict):
         five  = raw.get("five_hour")      or {}
@@ -525,27 +542,27 @@ class UsagePopup:
 
         if five:
             self._usage_card(
-                title="5 Saatlik Oturum Limiti",
+                title="5-Hour Session Limit",
                 used_pct=_pct(five),
                 resets_at=five.get("resets_at", ""),
                 bar_color=BLUE,
-                note="Kısa sürede çok mesaj gönderilince devreye girer.",
+                note="Triggered when too many messages are sent in a short time.",
             )
         if seven:
             self._usage_card(
-                title="7 Günlük Limit (Tüm Modeller)",
+                title="7-Day Limit (All Models)",
                 used_pct=_pct(seven),
                 resets_at=seven.get("resets_at", ""),
                 bar_color=GREEN,
-                note="Haftalık toplam kullanım.",
+                note="Total weekly usage.",
             )
         if opus:
             self._usage_card(
-                title="7 Günlük Opus Limiti",
+                title="7-Day Opus Limit",
                 used_pct=_pct(opus),
                 resets_at=opus.get("resets_at", ""),
                 bar_color=ACCENT,
-                note="Opus modeli için ayrı haftalık limit.",
+                note="Separate weekly limit for Opus model.",
             )
 
         if models:
@@ -558,23 +575,45 @@ class UsagePopup:
             card   = self._card()
             row    = tk.Frame(card, bg=CARD_BG)
             row.pack(fill="x")
-            tk.Label(row, text="Extra Kullanım (Aylık)",
+            tk.Label(row, text="Extra Usage (Monthly)",
                      bg=CARD_BG, fg=TEXT, font=("Segoe UI", 9, "bold")).pack(side="left")
             tk.Label(row, text=f"${used:.2f} / ${budget:.2f}",
                      bg=CARD_BG, fg=ORANGE, font=("Segoe UI", 9, "bold")).pack(side="right")
             self._progress_bar(card, pct_ex, ORANGE)
             remaining_usd = budget - used
-            tk.Label(card, text=f"Kalan: ${remaining_usd:.2f}",
+            tk.Label(card, text=f"Remaining: ${remaining_usd:.2f}",
                      bg=CARD_BG,
                      fg=(GREEN if pct_ex < 0.5 else (YELLOW if pct_ex < 0.8 else RED)),
                      font=("Segoe UI", 9)).pack(anchor="w", pady=(2, 0))
 
         if not (five or seven or opus):
             card = self._card()
-            self._lbl(card, "Kullanım verisi bulunamadı.", fg=DIM)
+            self._lbl(card, "No usage data found.", fg=DIM)
 
         if self._dot:
             self._dot.configure(fg=GREEN)
+
+    def _toggle_topmost(self):
+        self._always_on_top = not self._always_on_top
+        self._cfg_ref["always_on_top"] = self._always_on_top
+        try:
+            save_config(self._cfg_ref)
+        except Exception:
+            pass
+
+        if self._root:
+            try:
+                self._root.attributes("-topmost", self._always_on_top)
+                if self._always_on_top:
+                    self._root.lift()
+            except Exception:
+                pass
+
+        if self._pin:
+            self._pin.configure(
+                text="📌" if self._always_on_top else "📍",
+                fg=(ACCENT if self._always_on_top else DIM),
+            )
 
     def _draw_model_breakdown(self, models: Dict):
         items: List[Dict] = []
@@ -586,7 +625,7 @@ class UsagePopup:
             return
 
         card = self._card()
-        tk.Label(card, text="Model Dağılımı",
+        tk.Label(card, text="Model Breakdown",
                  bg=CARD_BG, fg=TEXT, font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(0, 4))
 
         MODEL_COLORS = {
@@ -596,7 +635,7 @@ class UsagePopup:
         }
 
         for item in items[:8]:
-            name = item.get("name") or item.get("model") or "Bilinmeyen"
+            name = item.get("name") or item.get("model") or "Unknown"
             val  = _pct(item)
             short = name
             color = DIM
@@ -616,12 +655,12 @@ class UsagePopup:
             fill = max(0, int(180 * min(val, 1.0)))
             if fill:
                 tk.Frame(bar, bg=color, height=6, width=fill).place(x=0, y=0)
-            tk.Label(row, text=f"%{int(val * 100)}",
+            tk.Label(row, text=f"{int(val * 100)}%",
                      bg=CARD_BG, fg=DIM, font=("Segoe UI", 8)).pack(side="left", padx=4)
 
     def _draw_chart(self):
         tk.Frame(self._body, bg=ACCENT, height=1).pack(fill="x", padx=16, pady=(8, 0))
-        tk.Label(self._body, text="Kullanım Geçmişi",
+        tk.Label(self._body, text="Usage History",
                  bg=DARK_BG, fg=TEXT, font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=16, pady=(6, 0))
         self._chart = HistoryChart(self._body, self._history)
         self._chart.pack(fill="x")
@@ -634,15 +673,15 @@ class UsagePopup:
         row.pack(fill="x")
         tk.Label(row, text=title, bg=CARD_BG, fg=TEXT,
                  font=("Segoe UI", 9, "bold")).pack(side="left")
-        tk.Label(row, text=f"%{int(used_pct * 100)} kullanıldı",
+        tk.Label(row, text=f"{int(used_pct * 100)}% used",
                  bg=CARD_BG, fg=TEXT, font=("Segoe UI", 9)).pack(side="right")
         self._progress_bar(card, used_pct, bar_color)
         remaining = max(0.0, 1.0 - used_pct)
         rem_color = GREEN if remaining > 0.5 else (YELLOW if remaining > 0.2 else RED)
-        tk.Label(card, text=f"Kalan: %{int(remaining * 100)}",
+        tk.Label(card, text=f"Remaining: {int(remaining * 100)}%",
                  bg=CARD_BG, fg=rem_color, font=("Segoe UI", 9)).pack(anchor="w", pady=(2, 0))
         if resets_at:
-            self._lbl(card, f"Sıfırlanma: {_fmt_reset(resets_at)}", fg=DIM, font_size=8)
+            self._lbl(card, f"Resets in: {_fmt_reset(resets_at)}", fg=DIM, font_size=8)
         if note:
             self._lbl(card, note, fg=DIM, font_size=8)
 
@@ -681,7 +720,7 @@ class SettingsWindow:
 
     def _run(self):
         root = tk.Tk()
-        root.title("Claude Usage Bar – Ayarlar")
+        root.title("Claude Usage Bar — Settings")
         root.configure(bg=DARK_BG)
         root.resizable(False, False)
         root.attributes("-topmost", True)
@@ -690,20 +729,20 @@ class SettingsWindow:
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         root.geometry(f"{W}x{H}+{(sw - W) // 2}+{(sh - H) // 2}")
 
-        tk.Label(root, text="Ayarlar", font=("Segoe UI", 14, "bold"),
+        tk.Label(root, text="Settings", font=("Segoe UI", 14, "bold"),
                  bg=DARK_BG, fg=ACCENT).pack(pady=(18, 6))
         tk.Frame(root, bg=ACCENT, height=2).pack(fill="x", padx=16)
 
         guide = tk.Frame(root, bg=CARD_BG, padx=14, pady=10)
         guide.pack(fill="x", padx=16, pady=(12, 0))
-        tk.Label(guide, text="sessionKey nasıl alınır?",
+        tk.Label(guide, text="How to get your sessionKey",
                  bg=CARD_BG, fg=ACCENT, font=("Segoe UI", 9, "bold")).pack(anchor="w")
         tk.Label(guide,
                  text=(
-                     "1. Tarayıcıda claude.ai'ye git ve giriş yap.\n"
-                     "2. F12 → Application → Cookies → https://claude.ai\n"
-                     "3. 'sessionKey' satırındaki Value'yu kopyala (sk-ant-sid… ile başlar).\n"
-                     "4. Aşağıya yapıştır → Kaydet."
+                     "1. Open claude.ai in your browser and sign in.\n"
+                     "2. Press F12 → Application → Cookies → https://claude.ai\n"
+                     "3. Copy the Value for the 'sessionKey' cookie (starts with sk-ant-sid…).\n"
+                     "4. Paste it below → Save."
                  ),
                  bg=CARD_BG, fg=TEXT, font=("Segoe UI", 8),
                  justify="left").pack(anchor="w", pady=(4, 0))
@@ -718,7 +757,7 @@ class SettingsWindow:
                            relief="flat", bd=4, show="*")
         entry.pack(fill="x", pady=(4, 4))
         show_var = tk.BooleanVar()
-        tk.Checkbutton(frame, text="Göster", variable=show_var,
+        tk.Checkbutton(frame, text="Show", variable=show_var,
                        command=lambda: entry.configure(show="" if show_var.get() else "*"),
                        bg=DARK_BG, fg=DIM, activebackground=DARK_BG,
                        selectcolor=CARD_BG, font=("Segoe UI", 8)).pack(anchor="w")
@@ -726,7 +765,7 @@ class SettingsWindow:
         # Polling interval presets
         frame2 = tk.Frame(root, bg=DARK_BG, padx=16)
         frame2.pack(fill="x", pady=(14, 0))
-        tk.Label(frame2, text="Yenileme aralığı:",
+        tk.Label(frame2, text="Refresh interval:",
                  bg=DARK_BG, fg=TEXT, font=("Segoe UI", 10)).pack(anchor="w", pady=(0, 6))
         preset_row = tk.Frame(frame2, bg=DARK_BG)
         preset_row.pack(anchor="w")
@@ -765,10 +804,10 @@ class SettingsWindow:
             self.on_save(self.cfg)
             root.destroy()
 
-        tk.Button(bf, text="  Kaydet  ", command=save,
+        tk.Button(bf, text="  Save  ", command=save,
                   bg=ACCENT, fg="white", font=("Segoe UI", 10, "bold"),
                   padx=10, pady=6, relief="flat", cursor="hand2").pack(side="left", padx=6)
-        tk.Button(bf, text="  İptal  ", command=root.destroy,
+        tk.Button(bf, text="  Cancel  ", command=root.destroy,
                   bg="#2a2a4a", fg=TEXT, font=("Segoe UI", 10),
                   padx=10, pady=6, relief="flat", cursor="hand2").pack(side="left", padx=6)
 
@@ -781,23 +820,24 @@ class ClaudeUsageBar:
     def __init__(self):
         self.cfg      = load_config()
         self._history = HistoryManager()
-        self._popup   = UsagePopup(self._history)
+        self._popup   = UsagePopup(self._history, self.cfg)
         self._tray: Optional[pystray.Icon] = None
         self._running = True
 
     def run(self):
         menu = pystray.Menu(
-            pystray.MenuItem("Kullanımı Göster", self._on_show,    default=True),
-            pystray.MenuItem("Şimdi Yenile",     self._on_refresh),
+            pystray.MenuItem("Show Usage",  self._on_show,    default=True),
+            pystray.MenuItem("Refresh Now", self._on_refresh),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Ayarlar",          self._on_settings),
+            pystray.MenuItem("Settings",    self._on_settings),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Çıkış",            self._on_quit),
+            pystray.MenuItem("Quit",        self._on_quit),
         )
         self._tray = pystray.Icon(
             "claude-usage", make_icon(), "Claude Usage Bar", menu
         )
         threading.Thread(target=self._loop, daemon=True).start()
+        threading.Thread(target=lambda: (time.sleep(0.7), self._popup.show()), daemon=True).start()
         self._tray.run()
 
     def _loop(self):
@@ -814,9 +854,9 @@ class ClaudeUsageBar:
         sk = self.cfg.get("session_key", "").strip()
         if not sk:
             self._popup.update_data(
-                {"ok": False, "error": "sessionKey girilmedi. Sağ tık → Ayarlar."}
+                {"ok": False, "error": "No sessionKey set. Right-click → Settings."}
             )
-            self._set_icon(error=True, title="Claude Usage Bar – kurulum gerekli")
+            self._set_icon(error=True, title="Claude Usage Bar — setup required")
             return
 
         result = ClaudeWebAPI(sk).fetch_all()
@@ -830,10 +870,10 @@ class ClaudeUsageBar:
             self._set_icon(
                 five_pct=five_used,
                 seven_pct=seven_used,
-                title=f"Claude Usage Bar — 5h: %{int(five_used*100)} · 7d: %{int(seven_used*100)} kullanıldı",
+                title=f"Claude Usage Bar — 5h: {int(five_used*100)}% · 7d: {int(seven_used*100)}% used",
             )
         else:
-            self._set_icon(error=True, title="Claude Usage Bar – hata")
+            self._set_icon(error=True, title="Claude Usage Bar — error")
 
     def _set_icon(self, five_pct: Optional[float] = None,
                   seven_pct: Optional[float] = None,
